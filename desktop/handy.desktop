@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=
+Comment=Handy
+Exec=env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE GDK_BACKEND=x11 /usr/bin/handy
+StartupWMClass=handy
+Icon=handy
+Name=Handy
+Terminal=false
+Type=Application

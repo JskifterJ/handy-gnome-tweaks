@@ -1,0 +1,6 @@
+[Unit]
+Description=Sync Handy's Transcribe shortcut to a GNOME custom shortcut
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/handy-shortcut-sync --once

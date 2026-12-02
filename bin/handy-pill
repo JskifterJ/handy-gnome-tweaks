@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Small floating pill for Handy dictation (Wispr Flow style).
+
+  recording     -> red dot + elapsed time
+  SIGUSR1       -> switch to "transcribing": a bar that fills over the
+                   estimated transcription time (recording length x the
+                   speed measured on earlier runs), finishing when Handy logs
+                   that transcription is done.
+  SIGTERM / cancel in Handy's log -> close.
+
+Started and signalled by ~/.local/bin/handy-bt-toggle. Runs under XWayland
+(override-redirect popup) so it can sit centred, stay on top and never take
+keyboard focus away from the window Handy pastes into.
+"""
+import os, re, signal, statistics, subprocess, sys, time, warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+os.environ["GDK_BACKEND"] = "x11"
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDFILE = os.path.join(RUNTIME, "handy-pill.pid")
+HANDY_LOG = os.environ.get("HANDY_PILL_LOG") or os.path.expanduser("~/.local/share/com.pais.handy/logs/handy.log")
+STATE_DIR = os.path.expanduser("~/.local/state/handy-pill")
+RATES = os.path.join(STATE_DIR, "rates")        # seconds of transcribing per second recorded
+DEFAULT_RATE = 0.33
+# Gap between the pill and the bottom edge of the screen, in pixels.
+BOTTOM_GAP = int(os.environ.get("HANDY_PILL_GAP", "28"))
+W, H = 112, 22
+
+DONE = re.compile(r"Transcription completed in|Recording produced no audio samples|"
+                  r"Failed to paste|Transcription failed")
+CANCEL = re.compile(r"Initiating operation cancellation|operation cancelled|Recording stop cancelled")
+
+CSS = b"""
+window { background: transparent; }
+#pill { background: rgba(20,20,22,0.88); border-radius: 11px; padding: 0 10px; }
+#label { color: #e8e8e8; font: 600 8pt sans-serif; }
+#dot { color: #ff4d4f; font: 8pt sans-serif; }
+#trough { background: rgba(255,255,255,0.15); border-radius: 2px; }
+#fill { background: #7aa2ff; border-radius: 2px; }
+"""
+
+
+def load_rate():
+    try:
+        vals = [float(x) for x in open(RATES).read().split()][-10:]
+        return statistics.median(vals) if vals else DEFAULT_RATE
+    except (OSError, ValueError):
+        return DEFAULT_RATE
+
+
+def save_rate(rate):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        vals = open(RATES).read().split()[-19:]
+    except OSError:
+        vals = []
+    open(RATES, "w").write("\n".join(vals + [f"{rate:.4f}"]) + "\n")
+
+
+class SlimBar(Gtk.Box):
+    """3 px rounded progress bar built from two CSS boxes
+    (Gtk.ProgressBar refuses to go below ~150 px wide)."""
+    def __init__(self, width=44, height=3):
+        super().__init__(name="trough")
+        self.width = width
+        self.set_size_request(width, height)
+        self.set_valign(Gtk.Align.CENTER)
+        self.fill = Gtk.Box(name="fill")
+        self.fill.set_size_request(height, height)
+        self.pack_start(self.fill, False, False, 0)
+
+    def set_fraction(self, f):
+        f = max(0.0, min(1.0, f))
+        self.fill.set_size_request(max(3, int(self.width * f)), -1)
+
+
+class Pill(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.set_app_paintable(True)
+        visual = self.get_screen().get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        self.set_accept_focus(False)
+        self.set_keep_above(True)
+        self.set_default_size(W, H)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), prov,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, name="pill")
+        box.set_size_request(W, H)
+        self.dot = Gtk.Label(label="●", name="dot")
+        self.label = Gtk.Label(label="0:00", name="label", xalign=0)
+        self.bar = SlimBar()
+        self.label.set_width_chars(4)
+        box.pack_start(self.dot, False, False, 0)
+        box.pack_start(self.label, False, False, 0)
+        box.pack_start(self.bar, True, True, 0)
+        self.add(box)
+
+        mon = Gdk.Display.get_default().get_primary_monitor() or \
+            Gdk.Display.get_default().get_monitor(0)
+        g = mon.get_geometry()
+        self.mon_geo = g
+        self.connect("size-allocate", lambda *_: self.place())
+
+        self.started = time.monotonic()
+        self.stopped = None
+        self.estimate = None
+        self.finishing = False
+        self.log_pos = self._log_size()
+
+        self.show_all()
+        self.bar.hide()
+        self.place()
+        GLib.timeout_add(100, self.tick)
+        GLib.timeout_add(600, self.blink)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.on_stop)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
+
+    def place(self):
+        """Centre horizontally using the real window size, near the bottom edge."""
+        w, h = self.get_size()
+        g = self.mon_geo
+        x, y = g.x + (g.width - w) // 2, g.y + g.height - h - BOTTOM_GAP
+        if os.environ.get("HANDY_PILL_DEBUG"): print("size", w, h, "pos", x, y, file=sys.stderr, flush=True)
+        if self.get_position() != (x, y):
+            self.move(x, y)
+
+    # --- Handy log ---
+    def _log_size(self):
+        try:
+            return os.path.getsize(HANDY_LOG)
+        except OSError:
+            return 0
+
+    def new_log_lines(self):
+        size = self._log_size()
+        if size < self.log_pos:          # log rotated (Handy rotates it when it grows)
+            self.log_pos = 0
+        if size == self.log_pos:
+            return []
+        with open(HANDY_LOG, errors="replace") as f:
+            f.seek(self.log_pos)
+            data = f.read()
+            self.log_pos = f.tell()
+        return data.splitlines()
+
+    # --- states ---
+    def on_stop(self, *_):
+        if self.stopped is None:
+            self.stopped = time.monotonic()
+            rec = self.stopped - self.started
+            self.rec_len = rec
+            self.estimate = max(0.8, rec * load_rate())
+            self.dot.hide()
+            self.bar.show()
+            self.label.set_text("")
+        return GLib.SOURCE_CONTINUE
+
+    def finish(self, success):
+        if self.finishing:
+            return
+        self.finishing = True
+        if success and self.stopped is not None and self.rec_len > 1:
+            save_rate((time.monotonic() - self.stopped) / self.rec_len)
+        self.bar.set_fraction(1.0)
+        self.label.set_text("Done" if success else "Cancelled")
+        GLib.timeout_add(350 if success else 600, self.quit)
+
+    def blink(self):
+        if self.stopped is None and not self.finishing:
+            self.dot.set_opacity(0.35 if self.dot.get_opacity() > 0.5 else 1.0)
+        return not self.finishing
+
+    def tick(self):
+        if self.finishing:
+            return False
+        for line in self.new_log_lines():
+            if CANCEL.search(line):
+                # restore the AirPods profile and resume paused media
+                subprocess.Popen([os.path.expanduser("~/.local/bin/handy-bt-toggle"), "--reset"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                self.finish(False)
+                return False
+            if self.stopped is not None and DONE.search(line):
+                self.finish(True)
+                return False
+        now = time.monotonic()
+        self.ticks = getattr(self, "ticks", 0) + 1
+        if self.ticks % 10 == 0 and subprocess.run(["pgrep", "-x", "handy"],
+                                                   capture_output=True).returncode != 0:
+            self.quit()                          # Handy quit
+            return False
+        if self.stopped is None:
+            s = int(now - self.started)
+            self.label.set_text(f"{s // 60}:{s % 60:02d}")
+            if now - self.started > 30 * 60:      # safety: never linger forever
+                self.quit()
+        else:
+            t = now - self.stopped
+            # Linear up to 90 % at the estimate, then creep towards 99 %.
+            frac = 0.9 * t / self.estimate if t < self.estimate else \
+                0.99 - 0.09 * (self.estimate / t)
+            self.bar.set_fraction(min(frac, 0.99))
+            left = self.estimate - t
+            self.label.set_text(f"{int(left) + 1}s" if left > 1 else "…")
+            if t > max(60, self.estimate * 4):    # Handy never reported back
+                self.quit()
+        return True
+
+    def quit(self, *_):
+        try:
+            if open(PIDFILE).read().strip() == str(os.getpid()):
+                os.remove(PIDFILE)
+        except OSError:
+            pass
+        Gtk.main_quit()
+        return False
+
+
+if __name__ == "__main__":
+    open(PIDFILE, "w").write(str(os.getpid()))
+    Pill()
+    Gtk.main()

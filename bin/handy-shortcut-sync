@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Keep the GNOME custom shortcut for Handy in sync with the "Transcribe"
+shortcut set in Handy's own settings (Wayland: Handy can't grab global keys,
+so GNOME runs ~/.local/bin/handy-bt-toggle instead)."""
+import json, os, subprocess, sys, time
+
+SETTINGS = os.path.expanduser("~/.local/share/com.pais.handy/settings_store.json")
+PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/handy/"
+SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:" + PATH
+LIST = "org.gnome.settings-daemon.plugins.media-keys"
+COMMAND = os.path.expanduser("~/.local/bin/handy-bt-toggle")
+
+MODS = {"ctrl": "<Control>", "control": "<Control>", "alt": "<Alt>", "option": "<Alt>",
+        "shift": "<Shift>", "super": "<Super>", "meta": "<Super>", "cmd": "<Super>",
+        "command": "<Super>", "win": "<Super>"}
+KEYS = {"\\": "backslash", "/": "slash", ",": "comma", ".": "period", ";": "semicolon",
+        "'": "apostrophe", "[": "bracketleft", "]": "bracketright", "-": "minus",
+        "=": "equal", "`": "grave", "space": "space", "enter": "Return", "return": "Return",
+        "tab": "Tab", "escape": "Escape", "esc": "Escape", "backspace": "BackSpace",
+        "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End",
+        "pageup": "Page_Up", "pagedown": "Page_Down", "up": "Up", "down": "Down",
+        "left": "Left", "right": "Right"}
+
+
+def to_gnome(binding: str) -> str:
+    parts = binding.lower().split("+")
+    # "ctrl++" style: an empty trailing part means the key itself is "+"
+    if binding.endswith("++"):
+        parts = parts[:-2] + ["plus"]
+    *mods, key = parts
+    out = "".join(MODS.get(m, "") for m in mods)
+    if key.startswith("f") and key[1:].isdigit():
+        return out + key.upper()
+    return out + KEYS.get(key, key)
+
+
+def gset(schema, key, value):
+    subprocess.run(["gsettings", "set", schema, key, value], check=True)
+
+
+def gget(schema, key):
+    return subprocess.run(["gsettings", "get", schema, key], capture_output=True, text=True).stdout.strip()
+
+
+def sync():
+    with open(SETTINGS) as f:
+        d = json.load(f)
+    s = d.get("settings", d)
+    binding = s["bindings"]["transcribe"]["current_binding"]
+    accel = to_gnome(binding)
+    lst = gget(LIST, "custom-keybindings")
+    if PATH not in lst:
+        items = [x.strip(" '") for x in lst.strip("@as []").split(",") if x.strip(" '")]
+        gset(LIST, "custom-keybindings", str(items + [PATH]))
+    gset(SCHEMA, "name", "'Handy dictation'")
+    gset(SCHEMA, "command", f"'{COMMAND}'")
+    if gget(SCHEMA, "binding") != f"'{accel}'":
+        gset(SCHEMA, "binding", f"'{accel}'")
+        print(f"Handy shortcut {binding!r} -> GNOME {accel}", flush=True)
+
+
+def main():
+    last = None
+    while True:
+        try:
+            m = os.stat(SETTINGS).st_mtime
+            if m != last:
+                last = m
+                sync()
+        except Exception as e:  # settings mid-write, gsettings hiccup, ...
+            print("sync failed:", e, file=sys.stderr, flush=True)
+            last = None
+        if "--once" in sys.argv:
+            return
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

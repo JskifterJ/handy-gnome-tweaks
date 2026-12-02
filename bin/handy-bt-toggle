@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Toggle Handy dictation, switching a connected Bluetooth headset (AirPods)
+# into headset mode (HFP, mic on) while recording and back to hi-fi
+# playback (A2DP) shortly after recording stops.
+#
+# Bound to a GNOME custom shortcut that mirrors Handy's own "Transcribe"
+# shortcut (see handy-shortcut-sync). Also pauses playing media (MPRIS) while
+# dictating and resumes it afterwards.
+
+set -u
+STATE="${XDG_RUNTIME_DIR:-/tmp}/handy-bt-toggle.state"   # holds card id + previous profile while recording
+RESTORE_DELAY="${HANDY_BT_RESTORE_DELAY:-1.5}"          # seconds to keep the mic after stopping
+HFP_PROFILES=(headset-head-unit headset-head-unit-msbc headset-head-unit-cvsd)
+LOG="${XDG_RUNTIME_DIR:-/tmp}/handy-bt-toggle.log"
+exec >>"$LOG" 2>&1
+log() { echo "$(date +%T) $*"; }
+
+RESET=0; [ "${1:-}" = --reset ] && RESET=1
+
+# GNOME repeats custom shortcuts while the key is held. Treat any press that
+# comes within DEBOUNCE ms of the previous one (ignored or not) as key repeat,
+# so holding the key toggles exactly once.
+DEBOUNCE_MS=700
+LAST="${XDG_RUNTIME_DIR:-/tmp}/handy-bt-toggle.last"
+now=$(date +%s%3N)
+prev=$(cat "$LAST" 2>/dev/null || echo 0)
+if [ "$RESET" = 0 ]; then
+  echo "$now" > "$LAST"
+  (( now - prev < DEBOUNCE_MS )) && exit 0
+fi
+
+# One toggle at a time (the stop path sleeps before restoring the profile).
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/handy-bt-toggle.lock"
+if [ "$RESET" = 1 ]; then flock -w 5 9 || exit 0; else
+  flock -n 9 || { log "busy, ignored"; exit 0; }
+fi
+
+# Prints the PipeWire ids and profiles of the first connected bluez card:
+# "<card id> <current profile name> <space-separated available profile names>"
+bt_card() {
+  pw-dump 2>/dev/null | python3 -c '
+import json, sys
+for o in json.load(sys.stdin):
+    i = o.get("info") or {}
+    props = i.get("props") or {}
+    if o.get("type", "").endswith("Device") and props.get("device.api") == "bluez5":
+        p = i.get("params") or {}
+        cur = (p.get("Profile") or [{}])[0].get("name", "")
+        avail = [x["name"] for x in p.get("EnumProfile", []) if x.get("available") != "no"]
+        print(o["id"], cur, " ".join(avail))
+        break
+'
+}
+
+profile_index() {  # card id, profile name -> index
+  pw-dump "$1" 2>/dev/null | python3 -c '
+import json, sys
+name = sys.argv[1]
+for o in json.load(sys.stdin):
+    for x in (o.get("info") or {}).get("params", {}).get("EnumProfile", []):
+        if x.get("name") == name:
+            print(x["index"]); sys.exit()
+' "$2"
+}
+
+set_profile() {  # card id, profile name
+  local idx; idx=$(profile_index "$1" "$2")
+  [ -n "$idx" ] && wpctl set-profile "$1" "$idx" && log "card $1 -> $2"
+}
+
+# The headset's mic node (bluez_input.*; WirePlumber keeps it present in A2DP too).
+bt_source_id() {
+  pw-dump 2>/dev/null | python3 -c '
+import json, sys
+for o in json.load(sys.stdin):
+    props = (o.get("info") or {}).get("props") or {}
+    if props.get("media.class") == "Audio/Source" and str(props.get("node.name","")).startswith("bluez_input."):
+        print(o["id"]); break
+'
+}
+
+
+pill_signal() { pkill "-$1" -f "^python3 $HOME/.local/bin/handy-pill" 2>/dev/null; }
+
+# Toggle via SIGUSR2 (Handy's own signal handler): instant. The CLI
+# (handy --toggle-transcription) spawns a second instance and was seen taking
+# 5-20 s or hanging. If Handy isn't running, start it (XWayland) first.
+handy_toggle() {
+  if ! pkill -USR2 -x handy; then
+    env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE GDK_BACKEND=x11 setsid /usr/bin/handy </dev/null >/dev/null 2>&1 9>&- &
+    for _ in $(seq 50); do sleep 0.2; pgrep -x handy >/dev/null && break; done
+    sleep 3   # let it register its signal handler and load settings
+    pkill -USR2 -x handy
+  fi
+}
+
+# --- media: pause what's playing while dictating, resume it afterwards ---
+MEDIA="${XDG_RUNTIME_DIR:-/tmp}/handy-bt-toggle.media"   # players we paused
+mpris_players() {
+  gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.ListNames 2>/dev/null | grep -o "org\.mpris\.MediaPlayer2\.[^']*"
+}
+mpris() {  # player, method
+  timeout 2 gdbus call --session --dest "$1" --object-path /org/mpris/MediaPlayer2 \
+    --method "org.mpris.MediaPlayer2.Player.$2" >/dev/null 2>&1
+}
+media_pause() {
+  touch "$MEDIA"   # keep players paused by a recording that is still restoring
+  for pl in $(mpris_players); do
+    st=$(timeout 2 gdbus call --session --dest "$pl" --object-path /org/mpris/MediaPlayer2 \
+      --method org.freedesktop.DBus.Properties.Get org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null)
+    if [[ "$st" == *Playing* ]]; then
+      echo "$pl" >> "$MEDIA"; mpris "$pl" Pause; log "paused $pl"
+    fi
+  done
+}
+media_resume() {
+  [ -s "$MEDIA" ] || { rm -f "$MEDIA"; return; }
+  sleep 0.5   # give the A2DP sink a moment so playback resumes on the AirPods
+  while read -r pl; do mpris "$pl" Play && log "resumed $pl"; done < "$MEDIA"
+  rm -f "$MEDIA"
+}
+
+# Is Handy actually recording? (its capture stream is named cpal-pulseaudio-<pid>)
+handy_recording() {
+  local pid; pid=$(pgrep -x handy | head -1) || return 1
+  pw-dump 2>/dev/null | grep -q "\"node.name\": \"cpal-pulseaudio-$pid\""
+}
+pill_start() {
+  pill_signal TERM
+  setsid "$HOME/.local/bin/handy-pill" </dev/null >>"$LOG" 2>&1 9>&- &
+}
+
+# A state file without a running recording is stale (Handy restarted or
+# cancelled with Escape): drop it and treat this press as a new start.
+if [ -f "$STATE" ] && ! handy_recording; then
+  log "stale state, starting fresh"
+  read -r card prev < "$STATE"; rm -f "$STATE"
+  [ "$card" != none ] && [[ "$prev" != headset-head-unit* ]] && set_profile "$card" "$prev"
+  pill_signal TERM
+  media_resume
+fi
+[ "$RESET" = 1 ] && exit 0
+
+if [ -f "$STATE" ]; then
+  # --- stop recording ---
+  read -r card prev < "$STATE"
+  rm -f "$STATE"
+  handy_toggle
+  pill_signal USR1
+  log "stop; restoring $prev in ${RESTORE_DELAY}s"
+  flock -u 9   # allow a new recording to start during the delay
+  sleep "$RESTORE_DELAY"
+  # Only restore if a new recording hasn't started meanwhile.
+  if [ ! -f "$STATE" ]; then
+    set_profile "$card" "$prev"
+    media_resume
+  fi
+  exit 0
+fi
+
+# --- start recording ---
+media_pause
+read -r card cur avail <<<"$(bt_card)"
+if [ -n "${card:-}" ]; then
+  if [[ "$cur" == headset-head-unit* ]]; then
+    echo "$card $cur" > "$STATE"   # already in HFP; nothing to restore
+  else
+    for p in "${HFP_PROFILES[@]}"; do
+      if [[ " $avail " == *" $p "* ]]; then
+        echo "$card $cur" > "$STATE"
+        set_profile "$card" "$p"
+        break
+      fi
+    done
+    # Wait (max ~3 s) for HFP to be active so the first words aren't lost.
+    for _ in $(seq 30); do
+      [[ "$(bt_card | cut -d' ' -f2)" == headset-head-unit* ]] && break
+      sleep 0.1
+    done
+    sleep 0.4   # let the SCO audio link settle
+  fi
+  [ -f "$STATE" ] || echo "none none" > "$STATE"   # headset without HFP
+  src=$(bt_source_id)
+  [ -n "$src" ] && wpctl set-default "$src" && log "default source -> $src"
+else
+  echo "none none" > "$STATE"   # no headset: just track toggle state
+fi
+log "start (card=${card:-none} prev=${cur:-none})"
+handy_toggle
+pill_start

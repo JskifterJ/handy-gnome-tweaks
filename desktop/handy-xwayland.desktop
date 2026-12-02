@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Handy (XWayland)
+Comment=Start Handy under XWayland so it doesn't ask for Remote Desktop access
+Exec=env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE GDK_BACKEND=x11 /usr/bin/handy
+StartupNotify=false
+Terminal=false
+X-GNOME-Autostart-enabled=true
