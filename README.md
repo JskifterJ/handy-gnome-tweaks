@@ -69,12 +69,14 @@ On GNOME Wayland, Handy 0.10.2 has three problems these scripts work around:
 
 1. At every launch it sets up its `enigo` input backend through the
    RemoteDesktop portal, so GNOME asks for "Remote Desktop" access each time,
-   even when typing goes through `ydotool`.
+   even when typing goes through `ydotool`
+   ([cjpais/Handy#2601](https://github.com/cjpais/Handy/issues/2601)).
 2. `handy --toggle-transcription` starts a second process to pass the
    message on. In my testing that took 5–20 s or hung after a few calls, so
    the scripts use `SIGUSR2`, which Handy handles directly.
 3. With `wl-clipboard` installed, a `wl-copy --primary` that never exits holds
-   Handy's paste lock forever, and every later paste queues behind it.
+   Handy's paste lock forever, and every later paste queues behind it
+   (fixed by [cjpais/Handy#2561](https://github.com/cjpais/Handy/pull/2561), not yet merged).
 
 Starting Handy with `env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE GDK_BACKEND=x11`
 makes it a plain X11 app: X11 input for `enigo` (no portal), the X11
