@@ -1,9 +1,15 @@
 [Unit]
 Description=ydotool daemon
+# /dev/uinput only becomes accessible once you log in to the desktop, so start
+# with the graphical session and keep retrying instead of giving up.
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/ydotoold
 Restart=on-failure
+RestartSec=2
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

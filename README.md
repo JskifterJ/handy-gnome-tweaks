@@ -26,8 +26,8 @@ WirePlumber 0.5, and AirPods Pro.
   hotkeys, so a GNOME custom shortcut does the work. A systemd path unit
   watches Handy's settings and keeps that GNOME shortcut in sync with Handy's
   "Transcribe" binding. Nothing polls.
-- **No Remote Desktop popup, and pasting that works.** Handy runs under
-  XWayland and types through `ydotool`. See [Why XWayland?](#why-xwayland).
+- **Pasting without the Remote Desktop popup**, as long as `ydotoold` is
+  running. Handy runs under XWayland and types through `ydotool`. See [Why XWayland?](#why-xwayland).
 
 ## Install
 
@@ -79,10 +79,14 @@ On GNOME Wayland, Handy 0.10.2 has three problems these scripts work around:
    (fixed by [cjpais/Handy#2561](https://github.com/cjpais/Handy/pull/2561), not yet merged).
 
 Starting Handy with `env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE GDK_BACKEND=x11`
-makes it a plain X11 app: X11 input for `enigo` (no portal), the X11
+makes it a plain X11 app: X11 input for `enigo`, the X11
 clipboard (GNOME keeps it in sync with Wayland apps), and `ydotool` for key
 presses. Unset **both** variables: with only `WAYLAND_DISPLAY` removed, Handy
 still thinks it's on Wayland and hits problem 3.
+
+This does not remove the prompt completely: if `ydotoold` isn't running, Handy
+falls back to `enigo` when it pastes, and GNOME asks for Remote Desktop access
+even under XWayland. Check `systemctl --user status ydotoold` if it appears.
 
 ## Limits
 
